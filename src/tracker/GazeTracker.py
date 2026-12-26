@@ -24,10 +24,13 @@ import mediapipe as mp
 import time
 import threading
 from pathlib import Path
+import json
+import math
 
 from utils.utils import *
 from utils.config import MID_X, MID_Y, LR, EPOCH, BATCH_SIZE
-from utils.OneEuroTuner import OneEuroTuner
+from utils.OneEuroTuner import OneEuroTuner, load_filter_settings
+from utils.OBSOverlay import OBSOverlay
 
 from .GazeDataLogger import GazeDataLogger
 from .GazeModel import GazeModel
@@ -368,7 +371,7 @@ class GazeTracker:
             cv2.waitKey(1)
             angle = (angle + 18) % 360
 
-    def run(self, webcam: cv2.VideoCapture, force_calibrate: bool = False) -> None:
+    def run(self, webcam: cv2.VideoCapture, force_calibrate: bool = False, obs: bool = False, headless: bool = False) -> None:
         """
         Runs the gaze tracking loop, capturing frames and processing gaze estimation.
         Performs calibration and fine-tuning before running the tracking.
@@ -398,6 +401,11 @@ class GazeTracker:
                 print("Saved calibration loaded.")
             except Exception as exc:
                 print(f"Calibration restore failed: {exc}")
+
+        if headless and not restored:
+            raise RuntimeError(
+                "Saved calibration required. Run --obs --calibrate first."
+            )
 
         if not restored:
             self.reset_model()
@@ -453,103 +461,139 @@ class GazeTracker:
 
             print("Calibration saved.")
 
-        cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
-        cv2.setWindowProperty(self.window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
-        fullscreen = True
+        overlay = OBSOverlay() if obs else None
+
+        if obs:
+            cv2.destroyAllWindows()
+        else:
+            cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
+            cv2.setWindowProperty(
+                self.window_name,
+                cv2.WND_PROP_FULLSCREEN,
+                cv2.WINDOW_FULLSCREEN,
+            )
+
+        fullscreen = not obs
 
         gaze_x_px, gaze_y_px = MID_X, MID_Y
 
         self.reset_gaze_filters()
-        tuner = OneEuroTuner(window_name="EyeTheia Controls")
+        tuner = None
+
+        if headless:
+            settings = load_filter_settings(
+                self.calibration_path.parent / "settings.json"
+            )
+
+            self.gaze_filter_x = OneEuroFilter(**settings)
+            self.gaze_filter_y = OneEuroFilter(**settings)
+
+        else:
+            tuner = OneEuroTuner(window_name="EyeTheia Controls")
 
         start_time = time.perf_counter()
 
-        with mp.solutions.face_mesh.FaceMesh(refine_landmarks=True, max_num_faces=1) as face_mesh:
-            while True:
-                success, img = webcam.read()
-                if not success:
-                    print("Error reading from the webcam.")
-                    break
-
-                freq, mincutoff, beta, dcutoff = tuner.update_filters(
-                    self.gaze_filter_x, self.gaze_filter_y
-                )
-
-                img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                img_mp = face_mesh.process(img_rgb)
-
-                if img_mp.multi_face_landmarks:
-                    for face_landmarks in img_mp.multi_face_landmarks:
-                        face_input, left_eye_input, right_eye_input, face_grid_input = self.extract_features(
-                            img, face_landmarks, SCREEN_WIDTH, SCREEN_HEIGHT
-                        )
-
-                        gaze_x, gaze_y = self.predict_gaze(
-                            face_input, left_eye_input, right_eye_input, face_grid_input
-                        )
-
-                        match self.mp:
-                            case "itracker_mpiiface.tar":
-                                gx_px, gy_px = denormalized_MPIIFaceGaze(
-                                    gaze_x, gaze_y, SCREEN_WIDTH, SCREEN_HEIGHT
-                                )
-                            case "itracker_baseline.tar":
-                                gx_px, gy_px = gaze_cm_to_pixels(
-                                    gaze_x, gaze_y, SCREEN_WIDTH, SCREEN_HEIGHT
-                                )
-                            case _:
-                                raise ValueError("invalid model_path")
-
-                        timestamp = time.perf_counter() - start_time
-
-                        if self.gaze_filtered:
-                            gaze_x_px, gaze_y_px = self.filter_gaze_pixels(gx_px, gy_px, timestamp)
-                        else:
-                            gaze_x_px, gaze_y_px = gx_px, gy_px
-
-                white_bg = np.ones((SCREEN_HEIGHT, SCREEN_WIDTH, 3), dtype=np.uint8) * 255
-
-                cx, cy = int(gaze_x_px), int(gaze_y_px)
-                cv2.circle(white_bg, (cx, cy), 23, (0, 0, 0), 2)
-
-                cv2.putText(
-                    white_bg,
-                    f"OneEuroFilter: freq={freq}Hz  mincutoff={mincutoff:.2f}  beta={beta:.3f}  dcutoff={dcutoff:.2f}",
-                    (20, 40),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6,
-                    (0, 0, 0),
-                    1,
-                    cv2.LINE_AA,
-                )
-
-                cv2.putText(
-                    white_bg,
-                    "Esc: toggle fullscreen  |  Q: quit",
-                    (20, SCREEN_HEIGHT - 30),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6,
-                    (0, 0, 0),
-                    1,
-                    cv2.LINE_AA,
-                )
-
-                cv2.imshow(self.window_name, white_bg)
-
-                key = cv2.waitKey(1) & 0xFF
-                if key == ord("q"):
-                    break
-                elif key == 27:  # ESC
-                    fullscreen = not fullscreen
-                    cv2.setWindowProperty(
-                        self.window_name,
-                        cv2.WND_PROP_FULLSCREEN,
-                        cv2.WINDOW_FULLSCREEN if fullscreen else cv2.WINDOW_NORMAL,
-                    )
-
-        cv2.destroyWindow(self.window_name)
         try:
-            cv2.destroyWindow("EyeTheia Controls")
-        except cv2.error:
-            pass
-        # self.logger.save_data()
+            if overlay is not None:
+                overlay.start()
+
+            with mp.solutions.face_mesh.FaceMesh(refine_landmarks=True, max_num_faces=1) as face_mesh:
+                while True:
+                    success, img = webcam.read()
+                    if not success:
+                        print("Error reading from the webcam.")
+                        break
+
+                    if tuner is not None:
+                        freq, mincutoff, beta, dcutoff = tuner.update_filters(
+                            self.gaze_filter_x, self.gaze_filter_y
+                        )
+
+                    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                    img_mp = face_mesh.process(img_rgb)
+
+                    if img_mp.multi_face_landmarks:
+                        for face_landmarks in img_mp.multi_face_landmarks:
+                            face_input, left_eye_input, right_eye_input, face_grid_input = self.extract_features(
+                                img, face_landmarks, SCREEN_WIDTH, SCREEN_HEIGHT
+                            )
+
+                            gaze_x, gaze_y = self.predict_gaze(
+                                face_input, left_eye_input, right_eye_input, face_grid_input
+                            )
+
+                            match self.mp:
+                                case "itracker_mpiiface.tar":
+                                    gx_px, gy_px = denormalized_MPIIFaceGaze(
+                                        gaze_x, gaze_y, SCREEN_WIDTH, SCREEN_HEIGHT
+                                    )
+                                case "itracker_baseline.tar":
+                                    gx_px, gy_px = gaze_cm_to_pixels(
+                                        gaze_x, gaze_y, SCREEN_WIDTH, SCREEN_HEIGHT
+                                    )
+                                case _:
+                                    raise ValueError("invalid model_path")
+
+                            timestamp = time.perf_counter() - start_time
+
+                            if self.gaze_filtered:
+                                gaze_x_px, gaze_y_px = self.filter_gaze_pixels(gx_px, gy_px, timestamp)
+                            else:
+                                gaze_x_px, gaze_y_px = gx_px, gy_px
+
+                    if overlay is not None:
+                        if img_mp.multi_face_landmarks:
+                            overlay.publish(
+                                gaze_x_px, gaze_y_px,
+                                SCREEN_WIDTH, SCREEN_HEIGHT,
+                            )
+                        else:
+                            overlay.clear()
+                    else:
+                        white_bg = np.ones((SCREEN_HEIGHT, SCREEN_WIDTH, 3), dtype=np.uint8) * 255
+
+                        cx, cy = int(gaze_x_px), int(gaze_y_px)
+                        cv2.circle(white_bg, (cx, cy), 23, (0, 0, 0), 2)
+
+                        cv2.putText(
+                            white_bg,
+                            f"OneEuroFilter: freq={freq}Hz  mincutoff={mincutoff:.2f}  beta={beta:.3f}  dcutoff={dcutoff:.2f}",
+                            (20, 40),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.6,
+                            (0, 0, 0),
+                            1,
+                            cv2.LINE_AA,
+                        )
+
+                        cv2.putText(
+                            white_bg,
+                            "Esc: toggle fullscreen  |  Q: quit",
+                            (20, SCREEN_HEIGHT - 30),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.6,
+                            (0, 0, 0),
+                            1,
+                            cv2.LINE_AA,
+                        )
+
+                        cv2.imshow(self.window_name, white_bg)
+
+                    if headless:
+                        continue
+
+                    key = cv2.waitKey(1) & 0xFF
+                    if key == ord("q"):
+                        break
+                    elif key == 27 and not obs:  # ESC
+                        fullscreen = not fullscreen
+                        cv2.setWindowProperty(
+                            self.window_name,
+                            cv2.WND_PROP_FULLSCREEN,
+                            cv2.WINDOW_FULLSCREEN if fullscreen else cv2.WINDOW_NORMAL,
+                        )
+
+        finally:
+            if overlay is not None:
+                overlay.stop()
+            cv2.destroyAllWindows()

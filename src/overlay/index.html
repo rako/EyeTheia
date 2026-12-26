@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src ws://127.0.0.1:8765">
+<style>
+html, body, canvas {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+}
+canvas {
+    display: block;
+    pointer-events: none;
+}
+</style>
+</head>
+<body>
+<canvas id="gaze"></canvas>
+<script>
+const canvas = document.getElementById("gaze");
+const ctx = canvas.getContext("2d");
+canvas.style.opacity = "0.5";
+const trail = [];
+const lifetime = 350;
+let current = null;
+let lastUpdate = 0;
+
+function resize() {
+    canvas.width = innerWidth;
+    canvas.height = innerHeight;
+}
+
+window.addEventListener("resize", resize);
+resize();
+
+function connect() {
+    const ws = new WebSocket(
+        "ws://" + location.host + "/ws/gaze"
+    );
+
+    ws.onmessage = event => {
+        const data = JSON.parse(event.data);
+
+        if (Number.isFinite(data.opacity)) {
+            canvas.style.opacity = String(
+                Math.max(0, Math.min(1, data.opacity))
+            );
+        }
+
+        if (!data.valid) {
+            current = null;
+            trail.length = 0;
+            return;
+        }
+
+        lastUpdate = performance.now();
+        current = {
+            x: data.position.x,
+            y: data.position.y,
+            time: lastUpdate
+        };
+
+        trail.push(current);
+
+        if (trail.length > 120) {
+            trail.shift();
+        }
+    };
+
+    ws.onclose = () => {
+        current = null;
+        trail.length = 0;
+        setTimeout(connect, 1000);
+    };
+
+    ws.onerror = () => ws.close();
+}
+
+function render(now) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    while (
+        trail.length &&
+        now - trail[0].time > lifetime
+    ) {
+        trail.shift();
+    }
+
+    if (now - lastUpdate > 500) {
+        current = null;
+        trail.length = 0;
+    }
+
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    for (let i = 1; i < trail.length; i++) {
+        const a = trail[i - 1];
+        const b = trail[i];
+        const alpha = Math.max(
+            0, 1 - (now - b.time) / lifetime
+        );
+
+        ctx.strokeStyle = `rgba(255,255,255,${alpha * 0.30})`;
+        ctx.lineWidth = 4 + alpha * 18;
+
+        ctx.beginPath();
+        ctx.moveTo(
+            a.x * canvas.width,
+            a.y * canvas.height
+        );
+        ctx.lineTo(
+            b.x * canvas.width,
+            b.y * canvas.height
+        );
+        ctx.stroke();
+    }
+
+    if (current) {
+        ctx.beginPath();
+        ctx.arc(
+            current.x * canvas.width,
+            current.y * canvas.height,
+            18, 0, Math.PI * 2
+        );
+
+        ctx.fillStyle = "rgba(255,255,255,0.20)";
+        ctx.fill();
+
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "rgba(255,255,255,0.45)";
+        ctx.stroke();
+    }
+
+    requestAnimationFrame(render);
+}
+
+connect();
+requestAnimationFrame(render);
+</script>
+</body>
+</html>

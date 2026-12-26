@@ -717,3 +717,70 @@ If you use EyeTheia in your research, please cite the published ICPR paper:
 ```
 
 The paper was presented at the **28th International Conference on Pattern Recognition (ICPR 2026)** and published in the Springer *Lecture Notes in Computer Science* proceedings.
+
+## Custom Windows OBS Integration
+
+This fork adds local webcam-based gaze tracking for OBS.
+
+### Features
+
+- Persistent calibration and filter settings.
+- Local GPU inference.
+- Transparent gaze overlay in OBS.
+- Live opacity adjustment with persistent settings.
+- System tray controls for starting and stopping streams.
+- Automatic OBS startup and browser source refresh.
+- Automated upstream synchronization with regression tests.
+
+### Usage
+
+Enable the OBS WebSocket server with authentication.
+
+Add a Browser Source in OBS:
+
+- URL: http://127.0.0.1:8765/
+- Width and height: match the captured display.
+
+Run initial calibration:
+
+```powershell
+.venv/Scripts/python.exe src/main.py --calibrate
+```
+
+Start the tray application:
+
+```powershell
+.venv/Scripts/pythonw.exe src/tray.py
+```
+
+Left-click the tray icon to start or stop live streaming.
+Right-click for filter settings, opacity settings,
+recalibration, and exit.
+
+Starting a stream sends the configured OBS output
+to the configured streaming destination.
+
+### Local Data
+
+The overlay server binds only to 127.0.0.1.
+Calibration weights, settings, and diagnostic logs
+are stored locally in the ignored `.eyetheia/` directory.
+
+Webcam frames are processed locally by the tracker.
+The overlay receives normalized gaze coordinates.
+The OBS stream may transmit the rendered gaze overlay
+to the configured streaming destination.
+
+### Tests
+
+```powershell
+.venv/Scripts/python.exe -m pytest tests -q
+```
+
+### Upstream Synchronization
+
+The `custom` branch follows upstream `main` through
+a scheduled GitHub Actions workflow.
+
+Upstream changes are merged and tested before being pushed.
+Failures are reported through GitHub Issues.

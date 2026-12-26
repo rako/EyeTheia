@@ -34,6 +34,38 @@ def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
 
 
+def load_filter_settings(settings_path: Path) -> dict:
+    settings = {
+        "freq": 150,
+        "mincutoff": 1.5,
+        "beta": 0.02,
+        "dcutoff": 1.0,
+    }
+
+    try:
+        if settings_path.is_file():
+            saved = json.loads(
+                settings_path.read_text(encoding="utf-8")
+            )
+            loaded = {
+                key: float(saved.get(key, value))
+                for key, value in settings.items()
+            }
+            if not all(math.isfinite(v) for v in loaded.values()):
+                raise ValueError("Non-finite filter settings")
+            settings = loaded
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        print("Invalid filter settings. Using defaults.")
+
+
+    return {
+        "freq": int(_clamp(settings["freq"], 1, 150)),
+        "mincutoff": round(_clamp(settings["mincutoff"], 0.01, 5.0) * 100) / 100,
+        "beta": round(_clamp(settings["beta"], 0.0, 1.0) * 1000) / 1000,
+        "dcutoff": round(_clamp(settings["dcutoff"], 0.01, 5.0) * 100) / 100,
+    }
+
+
 class OneEuroTuner:
     """
     OpenCV UI for tuning OneEuroFilter parameters in real time.
@@ -52,27 +84,7 @@ class OneEuroTuner:
             / ".eyetheia" / "settings.json"
         )
 
-        settings = {
-            "freq": 150,
-            "mincutoff": 1.5,
-            "beta": 0.02,
-            "dcutoff": 1.0,
-        }
-
-        try:
-            if self.settings_path.is_file():
-                saved = json.loads(
-                    self.settings_path.read_text(encoding="utf-8")
-                )
-                loaded = {
-                    key: float(saved.get(key, value))
-                    for key, value in settings.items()
-                }
-                if not all(math.isfinite(v) for v in loaded.values()):
-                    raise ValueError("Non-finite filter settings")
-                settings = loaded
-        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
-            print("Invalid filter settings. Using defaults.")
+        settings = load_filter_settings(self.settings_path)
 
         cv2.createTrackbar(
             "freq (Hz)", self.window_name,

@@ -29,9 +29,15 @@ def main() -> None:
     # Retrieve the webcam URL from environment variables
     parser = argparse.ArgumentParser()
     parser.add_argument("--calibrate", action="store_true")
+    parser.add_argument("--obs", action="store_true", help="Enable OBS-only gaze overlay")
+    parser.add_argument("--headless", action="store_true", help="Run without interactive windows")
     args = parser.parse_args()
+    if args.headless and (not args.obs or args.calibrate):
+        parser.error("--headless requires --obs without --calibrate")
 
-    webcam_url: str = os.getenv("WEBCAM_URL", "0")  # Default to "0" for local webcam
+    webcam_url: str = os.getenv("WEBCAM_URL", "0")
+    if args.obs and webcam_url != "0":
+        raise ValueError("OBS mode requires a local webcam")  # Default to "0" for local webcam
 
     # Use the URL if provided; otherwise, default to the local webcam
     webcam = cv2.VideoCapture(webcam_url if webcam_url != "0" else 0)
@@ -43,7 +49,7 @@ def main() -> None:
     gaze_tracker = GazeTracker(model_path="itracker_baseline.tar")
 
     try:
-        gaze_tracker.run(webcam, force_calibrate=args.calibrate)
+        gaze_tracker.run(webcam, force_calibrate=args.calibrate, obs=args.obs, headless=args.headless)
     except KeyboardInterrupt:
         print("\nTracking stopped by user.")
     finally:
