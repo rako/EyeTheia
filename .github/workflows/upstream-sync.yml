@@ -5,76 +5,270 @@ on:
     - cron: '0 19 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: write
-  issues: write
+permissions: {}
 
 concurrency:
   group: upstream-sync
   cancel-in-progress: false
 
 jobs:
-  sync:
-    runs-on: windows-latest
-    timeout-minutes: 30
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      contents: read
+
+    outputs:
+      changed: ${{ steps.inspect.outputs.changed }}
+      safe: ${{ steps.inspect.outputs.safe }}
+      base: ${{ steps.inspect.outputs.base }}
+      upstream: ${{ steps.inspect.outputs.upstream }}
 
     steps:
-      - name: Checkout custom branch
-        uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           ref: custom
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Fetch and merge upstream
-        id: merge
+      - name: Inspect upstream changes
+        id: inspect
         shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          set -euo pipefail
 
-          git remote add upstream https://github.com/patherstevenson/EyeTheia.git
-          git fetch upstream main
+          git fetch --no-tags \
+            https://github.com/patherstevenson/EyeTheia.git \
+            main
 
-          if git merge-base --is-ancestor upstream/main HEAD; then
+          base=$(git rev-parse HEAD)
+          upstream=$(git rev-parse FETCH_HEAD)
+
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "$upstream" "$base"; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "safe=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          git merge --no-edit upstream/main
           echo "changed=true" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Python
-        if: steps.merge.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
-        uses: actions/setup-python@v6
+          python - "$base" "$upstream" <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          base, upstream = sys.argv[1:]
+          common = subprocess.check_output(
+              ["git", "merge-base", base, upstream]
+          ).strip().decode()
+
+          commits = subprocess.check_output(
+              ["git", "rev-list", f"{common}..{upstream}"]
+          ).splitlines()
+
+          safe = True
+
+          for commit in commits:
+              paths = subprocess.check_output([
+                  "git", "diff-tree",
+                  "--root", "-m", "-r",
+                  "--no-commit-id", "--name-only",
+                  "--no-renames", "-z", commit.decode()
+              ]).split(b"\0")
+
+              for path in paths:
+                  if not path:
+                      continue
+
+                  if path not in (b"README.md", b"README.rst"):
+                      safe = False
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"safe={str(safe).lower()}\n")
+
+          print(f"Documentation-only update: {safe}")
+          PY
+
+  validate:
+    needs: inspect
+    if: |
+      needs.inspect.outputs.safe == 'true' &&
+      (needs.inspect.outputs.changed == 'true' ||
+       github.event_name == 'workflow_dispatch')
+
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ needs.inspect.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare candidate
+        shell: bash
+        env:
+          UPSTREAM: ${{ needs.inspect.outputs.upstream }}
+          CHANGED: ${{ needs.inspect.outputs.changed }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ "$CHANGED" = "true" ]; then
+            git fetch --no-tags \
+              https://github.com/patherstevenson/EyeTheia.git \
+              "$UPSTREAM"
+
+            git merge --no-edit "$UPSTREAM"
+          fi
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.10'
 
       - name: Install dependencies
-        if: steps.merge.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
-          python -m pip install torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          set -euo pipefail
+
+          python -m pip install \
+            torch==2.6.0 \
+            torchvision==0.21.0 \
+            torchaudio==2.6.0 \
+            --index-url https://download.pytorch.org/whl/cpu
+
           python -m pip install -r requirements.txt
           python -m pip check
 
+      - name: Dependency vulnerability audit
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python -m pip install pip-audit==2.10.1
+          python -m pip_audit --strict
+
+      - name: Secret scan
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "gitleaks.zip"
+          $folder = Join-Path $env:RUNNER_TEMP "gitleaks"
+
+          Invoke-WebRequest `
+            -Uri "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip" `
+            -OutFile $archive
+
+          $expected = "d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e"
+
+          $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+
+          if ($actual -ne $expected) {
+            throw "Gitleaks checksum mismatch"
+          }
+
+          Expand-Archive $archive -DestinationPath $folder
+
+          & "$folder/gitleaks.exe" git --redact --no-banner .
+
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
       - name: Syntax check
-        if: steps.merge.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
         run: python -m compileall -q src tests
 
       - name: Regression tests
-        if: steps.merge.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
         run: python -m pytest tests -q --tb=short
 
-      - name: Push tested changes
-        if: steps.merge.outputs.changed == 'true'
-        run: git push origin HEAD:custom
+  publish:
+    needs: [inspect, validate]
 
-      - name: Report failure
-        if: failure()
+    if: |
+      needs.inspect.outputs.changed == 'true' &&
+      needs.inspect.outputs.safe == 'true' &&
+      needs.validate.result == 'success'
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: custom
+          fetch-depth: 0
+
+      - name: Publish approved documentation update
+        shell: bash
+        env:
+          BASE: ${{ needs.inspect.outputs.base }}
+          UPSTREAM: ${{ needs.inspect.outputs.upstream }}
+        run: |
+          set -euo pipefail
+
+          test "$(git rev-parse HEAD)" = "$BASE"
+
+          git fetch --no-tags \
+            https://github.com/patherstevenson/EyeTheia.git \
+            "$UPSTREAM"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git merge --no-edit "$UPSTREAM"
+
+          python - "$BASE" <<'PY'
+          import subprocess
+          import sys
+
+          paths = subprocess.check_output([
+              "git", "diff", "--name-only",
+              "--no-renames", "-z", sys.argv[1], "HEAD"
+          ]).split(b"\0")
+
+          allowed = {b"", b"README.md", b"README.rst"}
+
+          if any(path not in allowed for path in paths):
+              raise SystemExit("Unexpected non-documentation changes")
+          PY
+
+          git push origin HEAD:custom
+
+  report:
+    needs: [inspect, validate, publish]
+
+    if: |
+      always() &&
+      (needs.inspect.result == 'failure' ||
+       needs.validate.result == 'failure' ||
+       needs.publish.result == 'failure' ||
+       needs.inspect.outputs.safe == 'false')
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      issues: write
+
+    steps:
+      - name: Report blocked update
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          UPSTREAM: ${{ needs.inspect.outputs.upstream }}
         run: |
           gh issue create \
-            --title "Upstream sync failed (run $GITHUB_RUN_ID)" \
-            --body "Automatic upstream integration failed. No untested merge was pushed. Logs: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Upstream security review required ($GITHUB_RUN_ID)" \
+            --body "Automatic integration was blocked. Upstream commit: $UPSTREAM. Review changes and security checks before merging. Logs: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
