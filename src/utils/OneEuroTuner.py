@@ -14,8 +14,8 @@ It allows real-time adjustment of:
 - dcutoff
 
 Default values match the EyeTheia runtime configuration:
-freq = 30 Hz
-mincutoff = 1.2
+freq = 150 Hz
+mincutoff = 1.5
 beta = 0.02
 dcutoff = 1.0
 
@@ -24,6 +24,10 @@ dcutoff = 1.0
 """
 
 import cv2
+import json
+import os
+import math
+from pathlib import Path
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -43,18 +47,79 @@ class OneEuroTuner:
         cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(self.window_name, 560, 220)
 
-        # Default values aligned with GazeTracker filters
-        cv2.createTrackbar("freq (Hz)", self.window_name, 30, 150, lambda x: None)
-        cv2.createTrackbar("mincutoff x100", self.window_name, 150, 500, lambda x: None)
-        cv2.createTrackbar("beta x1000", self.window_name, 20, 1000, lambda x: None)
-        cv2.createTrackbar("dcutoff x100", self.window_name, 100, 500, lambda x: None)
+        self.settings_path = (
+            Path(__file__).resolve().parents[2]
+            / ".eyetheia" / "settings.json"
+        )
+
+        settings = {
+            "freq": 150,
+            "mincutoff": 1.5,
+            "beta": 0.02,
+            "dcutoff": 1.0,
+        }
+
+        try:
+            if self.settings_path.is_file():
+                saved = json.loads(
+                    self.settings_path.read_text(encoding="utf-8")
+                )
+                loaded = {
+                    key: float(saved.get(key, value))
+                    for key, value in settings.items()
+                }
+                if not all(math.isfinite(v) for v in loaded.values()):
+                    raise ValueError("Non-finite filter settings")
+                settings = loaded
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+            print("Invalid filter settings. Using defaults.")
+
+        cv2.createTrackbar(
+            "freq (Hz)", self.window_name,
+            int(_clamp(settings["freq"], 1, 150)),
+            150, lambda x: None
+        )
+        cv2.createTrackbar(
+            "mincutoff x100", self.window_name,
+            round(_clamp(settings["mincutoff"], 0.01, 5.0) * 100),
+            500, lambda x: None
+        )
+        cv2.createTrackbar(
+            "beta x1000", self.window_name,
+            round(_clamp(settings["beta"], 0.0, 1.0) * 1000),
+            1000, lambda x: None
+        )
+        cv2.createTrackbar(
+            "dcutoff x100", self.window_name,
+            round(_clamp(settings["dcutoff"], 0.01, 5.0) * 100),
+            500, lambda x: None
+        )
+
+    def save_settings(self, params):
+        settings = dict(zip(
+            ("freq", "mincutoff", "beta", "dcutoff"),
+            params
+        ))
+
+        try:
+            self.settings_path.parent.mkdir(
+                parents=True, exist_ok=True
+            )
+            temp = self.settings_path.with_suffix(".tmp")
+            temp.write_text(
+                json.dumps(settings, indent=2),
+                encoding="utf-8"
+            )
+            os.replace(temp, self.settings_path)
+        except OSError as exc:
+            print(f"Settings save failed: {exc}")
 
     def read(self) -> tuple[float, float, float, float]:
 
         freq = _clamp(
             cv2.getTrackbarPos("freq (Hz)", self.window_name),
             1,
-            120,
+            150,
         )
 
         mincutoff = _clamp(
@@ -79,7 +144,12 @@ class OneEuroTuner:
 
     def update_filters(self, filter_x, filter_y) -> tuple[float, float, float, float]:
 
-        params = self.read()
+        try:
+            params = self.read()
+        except cv2.error:
+            if self._last_params is None:
+                raise
+            return self._last_params
         freq, mincutoff, beta, dcutoff = params
 
         if params != self._last_params:
@@ -98,5 +168,6 @@ class OneEuroTuner:
             )
 
             self._last_params = params
+            self.save_settings(params)
 
         return params

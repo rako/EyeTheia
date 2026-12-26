@@ -13,6 +13,7 @@ This module initializes the webcam, loads the gaze tracking model, and starts th
 :date: February 2025
 """
 
+import argparse
 import cv2
 import os
 from tracker.GazeTracker import GazeTracker
@@ -26,6 +27,10 @@ def main() -> None:
     - Starts the gaze tracking process.
     """
     # Retrieve the webcam URL from environment variables
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--calibrate", action="store_true")
+    args = parser.parse_args()
+
     webcam_url: str = os.getenv("WEBCAM_URL", "0")  # Default to "0" for local webcam
 
     # Use the URL if provided; otherwise, default to the local webcam
@@ -38,7 +43,7 @@ def main() -> None:
     gaze_tracker = GazeTracker(model_path="itracker_baseline.tar")
 
     try:
-        gaze_tracker.run(webcam)
+        gaze_tracker.run(webcam, force_calibrate=args.calibrate)
     except KeyboardInterrupt:
         print("\nTracking stopped by user.")
     finally:

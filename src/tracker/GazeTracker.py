@@ -23,6 +23,7 @@ from torch.utils.data import Dataset, DataLoader
 import mediapipe as mp
 import time
 import threading
+from pathlib import Path
 
 from utils.utils import *
 from utils.config import MID_X, MID_Y, LR, EPOCH, BATCH_SIZE
@@ -52,6 +53,11 @@ class GazeTracker:
         self.mp = model_path
         self.model_path = os.path.abspath(os.path.join(os.path.dirname(__file__), f"../models/{model_path}"))
 
+        self.calibration_path = (
+            Path(__file__).resolve().parents[2]
+            / ".eyetheia" / "calibrated_model.pt"
+        )
+
         self._load_mean()
         self.model = GazeModel()
         self._load_model(self.model_path)
@@ -62,13 +68,13 @@ class GazeTracker:
 
         self.gaze_filtered: bool = True
         self.gaze_filter_x = OneEuroFilter(
-            freq=30,
+            freq=150,
             mincutoff=1.5,
             beta=0.02,
             dcutoff=1.0
         )
         self.gaze_filter_y = OneEuroFilter(
-            freq=30,
+            freq=150,
             mincutoff=1.5,
             beta=0.02,
             dcutoff=1.0
@@ -263,13 +269,13 @@ class GazeTracker:
         Useful when calibration restarts or when filtering is toggled.
         """
         self.gaze_filter_x = OneEuroFilter(
-            freq=30,
+            freq=150,
             mincutoff=1.5,
             beta=0.02,
             dcutoff=1.0
         )
         self.gaze_filter_y = OneEuroFilter(
-            freq=30,
+            freq=150,
             mincutoff=1.5,
             beta=0.02,
             dcutoff=1.0
@@ -297,7 +303,7 @@ class GazeTracker:
             )
             gaze_x, gaze_y = gaze_prediction.cpu().numpy().flatten()
 
-            self.logger.log_data(gaze_x, gaze_y)
+
 
             return float(gaze_x), float(gaze_y)
 
@@ -362,7 +368,7 @@ class GazeTracker:
             cv2.waitKey(1)
             angle = (angle + 18) % 360
 
-    def run(self, webcam: cv2.VideoCapture) -> None:
+    def run(self, webcam: cv2.VideoCapture, force_calibrate: bool = False) -> None:
         """
         Runs the gaze tracking loop, capturing frames and processing gaze estimation.
         Performs calibration and fine-tuning before running the tracking.
@@ -370,35 +376,82 @@ class GazeTracker:
         :param webcam: OpenCV VideoCapture object.
         :type webcam: cv2.VideoCapture
         """
-        calibration_dataset = self.calibration.run_calibration(webcam)
+        restored = False
 
-        print("\nFine-tuning the model with calibration data...")
-
-        done_event = threading.Event()
-        result_holder = {}
-
-        def worker():
+        if not force_calibrate and self.calibration_path.is_file():
             try:
-                self.train(calibration_dataset, epochs=EPOCH, learning_rate=LR, batch_size=BATCH_SIZE)
-                mean_error, std_error = self.calibration.evaluate_calibration_accuracy()
-                result_holder["mean_error"] = mean_error
-                result_holder["std_error"] = std_error
-                result_holder["error"] = None
-            except Exception as e:
-                result_holder["error"] = e
-            finally:
-                done_event.set()
+                checkpoint = torch.load(
+                    self.calibration_path,
+                    map_location=self.device,
+                    weights_only=True,
+                )
+                if checkpoint["base_model"] != self.mp:
+                    raise ValueError("Base model changed")
+                if checkpoint["screen_size"] != [SCREEN_WIDTH, SCREEN_HEIGHT]:
+                    raise ValueError("Screen resolution changed")
 
-        thread = threading.Thread(target=worker, daemon=True)
-        thread.start()
+                self.model.load_state_dict(
+                    checkpoint["state_dict"], strict=True
+                )
+                self.model.eval()
+                restored = True
+                print("Saved calibration loaded.")
+            except Exception as exc:
+                print(f"Calibration restore failed: {exc}")
 
-        self._show_loading_until_done(done_event)
+        if not restored:
+            self.reset_model()
+            self.calibration = Calibration(self)
+            calibration_dataset = self.calibration.run_calibration(webcam)
 
-        if result_holder.get("error") is not None:
-            raise result_holder["error"]
+            print("\nFine-tuning the model with calibration data...")
 
-        mean_error = result_holder.get("mean_error", 0.0)
-        std_error = result_holder.get("std_error", 0.0)
+            done_event = threading.Event()
+            result_holder = {}
+
+            def worker():
+                try:
+                    self.train(calibration_dataset, epochs=EPOCH, learning_rate=LR, batch_size=BATCH_SIZE)
+                    mean_error, std_error = self.calibration.evaluate_calibration_accuracy()
+                    result_holder["mean_error"] = mean_error
+                    result_holder["std_error"] = std_error
+                    result_holder["error"] = None
+                except Exception as e:
+                    result_holder["error"] = e
+                finally:
+                    done_event.set()
+
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+
+            self._show_loading_until_done(done_event)
+
+            if result_holder.get("error") is not None:
+                raise result_holder["error"]
+
+            mean_error = result_holder.get("mean_error", 0.0)
+            std_error = result_holder.get("std_error", 0.0)
+
+
+            self.model.eval()
+            self.calibration_path.parent.mkdir(
+                parents=True, exist_ok=True
+            )
+
+            temp_path = self.calibration_path.with_suffix(".tmp")
+
+            torch.save({
+                "base_model": self.mp,
+                "screen_size": [SCREEN_WIDTH, SCREEN_HEIGHT],
+                "state_dict": self.model.state_dict(),
+            }, temp_path)
+
+            os.replace(temp_path, self.calibration_path)
+
+            self.calibration.capture_points.clear()
+            del calibration_dataset
+
+            print("Calibration saved.")
 
         cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
         cv2.setWindowProperty(self.window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
@@ -495,5 +548,8 @@ class GazeTracker:
                     )
 
         cv2.destroyWindow(self.window_name)
-        cv2.destroyWindow("EyeTheia Controls")
+        try:
+            cv2.destroyWindow("EyeTheia Controls")
+        except cv2.error:
+            pass
         # self.logger.save_data()

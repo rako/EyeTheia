@@ -9,3 +9,5 @@ doc/
 dataset/
 artifacts/
 src/experiments/
+
+.eyetheia/
