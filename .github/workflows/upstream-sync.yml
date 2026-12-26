@@ -95,7 +95,10 @@ jobs:
 
   validate:
     needs: inspect
-    if: needs.inspect.result == 'success'
+    if: |
+      needs.inspect.outputs.safe == 'true' &&
+      (needs.inspect.outputs.changed == 'true' ||
+       github.event_name == 'workflow_dispatch')
 
     runs-on: windows-latest
     timeout-minutes: 30
